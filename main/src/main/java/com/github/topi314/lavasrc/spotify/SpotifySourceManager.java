@@ -291,10 +291,134 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 		return response;
 	}
 
+	@Nullable // Returns null if the ID cannot be extracted, which indicates that the input is not a valid Spotify URI or URL of the expected type
+	private String extractSpotifyId(@Nullable String value, String type) {
+		if (value == null || value.trim().isEmpty()) {
+			return null;
+		}
+
+		var normalizedValue = value.trim();
+		var spotifyPrefix = "spotify:" + type + ":";
+		if (normalizedValue.startsWith(spotifyPrefix)) {
+			return normalizedValue.substring(spotifyPrefix.length());
+		}
+
+		var webPrefix = "https://open.spotify.com/" + type + "/";
+		if (normalizedValue.startsWith(webPrefix)) {
+			var idPart = normalizedValue.substring(webPrefix.length());
+			var slashIndex = idPart.indexOf('/');
+			if (slashIndex >= 0) {
+				idPart = idPart.substring(0, slashIndex);
+			}
+			var queryIndex = idPart.indexOf('?');
+			if (queryIndex >= 0) {
+				idPart = idPart.substring(0, queryIndex);
+			}
+			return idPart.isEmpty() ? null : idPart;
+		}
+
+		return null;
+	}
+
+	@Nullable
+	private String toOpenSpotifyUrlFromId(@Nullable String id, String type) {
+		if (id == null || id.trim().isEmpty()) {
+			return null;
+		}
+		return "https://open.spotify.com/" + type + "/" + id.trim();
+	}
+
+	@Nullable
+	private String toOpenSpotifyUrl(@Nullable String spotifyUri, String type) {
+		if (spotifyUri == null || spotifyUri.trim().isEmpty()) {
+			return null;
+		}
+
+		var normalizedUri = spotifyUri.trim();
+		var spotifyPrefix = "spotify:" + type + ":";
+		if (normalizedUri.startsWith(spotifyPrefix)) {
+			return toOpenSpotifyUrlFromId(normalizedUri.substring(spotifyPrefix.length()), type);
+		}
+
+		if (normalizedUri.startsWith("https://open.spotify.com/")) {
+			return normalizedUri;
+		}
+
+		var id = extractSpotifyId(normalizedUri, type);
+		return toOpenSpotifyUrlFromId(id, type);
+	}
+
+	@Nullable
+	private String extractFirstImageUrl(JsonBrowser imageArray) {
+		if (imageArray.isNull()) {
+			return null;
+		}
+
+		for (var image : imageArray.values()) {
+			var url = image.get("url").text();
+			if (url != null && !url.isBlank()) {
+				return url;
+			}
+		}
+
+		return null;
+	}
+
+	@Nullable
+	private String firstNonBlank(@Nullable String... candidates) {
+		for (var candidate : candidates) {
+			if (candidate != null && !candidate.isBlank()) {
+				return candidate;
+			}
+		}
+		return null;
+	}
+
+	private String getTokenModeLabel() {
+		if (this.tokenTracker.hasCustomTokenEndpoint()) {
+			return "custom-endpoint-anonymous";
+		}
+
+		if (this.preferAnonymousToken) {
+			return "anonymous-preferred";
+		}
+
+		if (!this.tokenTracker.hasValidCredentials()) {
+			return this.tokenTracker.hasValidAccountCredentials() ? "account-anonymous" : "anonymous";
+		}
+
+		return "client-credentials";
+	}
+
+	private void logLoadPath(String itemType, String id, boolean preview, boolean usingPartnerApi) {
+		log.debug(
+			"Spotify load type={}, id={}, preview={}, path={}, tokenMode={}",
+			itemType,
+			id,
+			preview,
+			usingPartnerApi ? "PartnerAPI" : "WebAPI",
+			getTokenModeLabel()
+		);
+	}
+
+	@Nullable
 	private AudioTrack parsePartnerTrack(JsonBrowser json, boolean preview) {
-		var name = json.get("name").text();
+		return parsePartnerTrack(json, preview, null);
+	}
+
+	@Nullable
+	private AudioTrack parsePartnerTrack(JsonBrowser json, boolean preview, @Nullable String fallbackArtworkUrl) {
+		var name = json.get("name").safeText();
 		var uri = json.get("uri").text();
-		var id = uri.split(":")[2]; // spotify:track:{id}
+		var id = extractSpotifyId(uri, "track");
+		if (id == null) {
+			id = json.get("id").text();
+		}
+
+		if (id == null || id.isEmpty()) {
+			log.debug("Skipping Partner API track because it has no uri/id: {}", json.format());
+			return null;
+		}
 
 		String isrc = null;
 		try {
@@ -323,19 +447,30 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 		var artistName = "Unknown";
 		if (!artists.values().isEmpty()) {
 			artistName = artists.values().stream()
-				.map(artist -> artist.get("profile").get("name").text())
+				.map(artist -> artist.get("profile").get("name").safeText())
+				.filter(value -> !value.isEmpty())
 				.collect(Collectors.joining(", "));
+			if (artistName.isEmpty()) {
+				artistName = "Unknown";
+			}
 		}
 
 		var albumData = json.get("albumOfTrack");
-		var albumName = albumData.get("name").text();
-		var albumUrl = albumData.get("uri").text()
-			.replace("spotify:album:", "https://open.spotify.com/album/");
+		var albumName = albumData.get("name").safeText();
+		var albumUri = albumData.get("uri").text();
+		var albumUrl = toOpenSpotifyUrl(albumUri, "album");
+		if (albumUrl == null) {
+			albumUrl = toOpenSpotifyUrlFromId(albumData.get("id").text(), "album");
+		}
 
-		var coverArt = albumData.get("coverArt").get("sources");
-		String artworkUrl = null;
-		if (!coverArt.values().isEmpty()) {
-			artworkUrl = coverArt.index(0).get("url").text();
+		var artworkUrl = firstNonBlank(
+			extractFirstImageUrl(albumData.get("coverArt").get("sources")),
+			extractFirstImageUrl(albumData.get("images")),
+			extractFirstImageUrl(json.get("coverArt").get("sources")),
+			fallbackArtworkUrl
+		);
+		if (artworkUrl == null) {
+			log.debug("Partner track {} has no artwork URL in track/album payload", id);
 		}
 
 		var duration = json.get("duration").isNull() 
@@ -347,7 +482,10 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 		if (!artists.values().isEmpty()) {
 			var firstArtist = artists.index(0);
 			var artistUri = firstArtist.get("uri").text();
-			artistUrl = artistUri.replace("spotify:artist:", "https://open.spotify.com/artist/");
+			artistUrl = toOpenSpotifyUrl(artistUri, "artist");
+			if (artistUrl == null) {
+				artistUrl = toOpenSpotifyUrlFromId(firstArtist.get("id").text(), "artist");
+			}
 
 			var artistVisuals = firstArtist.get("visuals").get("avatarImage");
 			if (!artistVisuals.isNull() && !artistVisuals.get("sources").values().isEmpty()) {
@@ -366,11 +504,14 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 			}
 		}
 
-		var trackUrl = uri.replace("spotify:track:", "https://open.spotify.com/track/");
+		var trackUrl = toOpenSpotifyUrl(uri, "track");
+		if (trackUrl == null) {
+			trackUrl = toOpenSpotifyUrlFromId(id, "track");
+		}
 
 		return new SpotifyAudioTrack(
 			new AudioTrackInfo(
-				name,
+				name.isEmpty() ? "Unknown" : name,
 				artistName,
 				preview ? PREVIEW_LENGTH : duration,
 				id,
@@ -379,7 +520,7 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 				artworkUrl,
 				isrc
 			),
-			albumName,
+			albumName.isEmpty() ? "Unknown Album" : albumName,
 			albumUrl,
 			artistUrl,
 			artistArtworkUrl,
@@ -390,15 +531,14 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 	}
 
 	private AudioItem parsePartnerAlbum(JsonBrowser albumData, boolean preview) {
-		var albumName = albumData.get("name").text();
-		var albumUrl = albumData.get("uri").text()
-			.replace("spotify:album:", "https://open.spotify.com/album/");
-
-		var coverArt = albumData.get("coverArt").get("sources");
-		String artworkUrl = null;
-		if (!coverArt.values().isEmpty()) {
-			artworkUrl = coverArt.index(0).get("url").text();
+		var albumName = albumData.get("name").safeText();
+		var albumUri = albumData.get("uri").text();
+		var albumUrl = toOpenSpotifyUrl(albumUri, "album");
+		if (albumUrl == null) {
+			albumUrl = toOpenSpotifyUrlFromId(albumData.get("id").text(), "album");
 		}
+
+		var artworkUrl = extractFirstImageUrl(albumData.get("coverArt").get("sources"));
 
 		var artists = albumData.get("artists").get("items");
 		String artistName = null;
@@ -407,13 +547,16 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 		}
 
 		var tracks = new ArrayList<AudioTrack>();
-		var tracksData = albumData.get("tracks").get("items");
-		var totalCount = albumData.get("tracks").get("totalCount").asLong(0);
+		var tracksData = albumData.get("tracksV2").get("items");
+		var totalCount = albumData.get("tracksV2").get("totalCount").asLong(0);
 
 		for (var trackItem : tracksData.values()) {
 			var track = trackItem.get("track");
 			if (!track.isNull()) {
-				tracks.add(parsePartnerTrack(track, preview));
+				var parsedTrack = parsePartnerTrack(track, preview, artworkUrl);
+				if (parsedTrack != null) {
+					tracks.add(parsedTrack);
+				}
 			}
 		}
 
@@ -422,7 +565,7 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 		}
 
 		return new SpotifyAudioPlaylist(
-			albumName,
+			albumName.isEmpty() ? "Unknown Album" : albumName,
 			tracks,
 			ExtendedAudioPlaylist.Type.ALBUM,
 			albumUrl,
@@ -433,17 +576,17 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 	}
 
 	private AudioItem parsePartnerPlaylist(JsonBrowser playlistData, boolean preview) {
-		var playlistName = playlistData.get("name").text();
-		var playlistUrl = playlistData.get("uri").text()
-			.replace("spotify:playlist:", "https://open.spotify.com/playlist/");
+		var playlistName = playlistData.get("name").safeText();
+		var playlistUri = playlistData.get("uri").text();
+		var playlistUrl = toOpenSpotifyUrl(playlistUri, "playlist");
+		if (playlistUrl == null) {
+			playlistUrl = toOpenSpotifyUrlFromId(playlistData.get("id").text(), "playlist");
+		}
 
 		var images = playlistData.get("images").get("items");
 		String artworkUrl = null;
 		if (!images.values().isEmpty()) {
-			var sources = images.index(0).get("sources");
-			if (!sources.values().isEmpty()) {
-				artworkUrl = sources.index(0).get("url").text();
-			}
+			artworkUrl = extractFirstImageUrl(images.index(0).get("sources"));
 		}
 
 		var owner = playlistData.get("ownerV2").get("data");
@@ -469,7 +612,10 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 			}
 
 			if (!itemData.isNull()) {
-				tracks.add(parsePartnerTrack(itemData, preview));
+				var parsedTrack = parsePartnerTrack(itemData, preview, artworkUrl);
+				if (parsedTrack != null) {
+					tracks.add(parsedTrack);
+				}
 			}
 		}
 
@@ -478,7 +624,7 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 		}
 
 		return new SpotifyAudioPlaylist(
-			playlistName,
+			playlistName.isEmpty() ? "Unknown Playlist" : playlistName,
 			tracks,
 			ExtendedAudioPlaylist.Type.PLAYLIST,
 			playlistUrl,
@@ -795,7 +941,9 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 	}
 
 	public AudioItem getAlbum(String id, boolean preview) throws IOException {
-		if (shouldUsePartnerAPI()) {
+		var usePartnerApi = shouldUsePartnerAPI();
+		logLoadPath("album", id, preview, usePartnerApi);
+		if (usePartnerApi) {
 			return getAlbumFromPartnerAPI(id, preview);
 		} else {
 			return getAlbumFromWebAPI(id, preview);
@@ -874,7 +1022,9 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 	}
 
 	public AudioItem getPlaylist(String id, boolean preview) throws IOException {
-		if (shouldUsePartnerAPI()) {
+		var usePartnerApi = shouldUsePartnerAPI();
+		logLoadPath("playlist", id, preview, usePartnerApi);
+		if (usePartnerApi) {
 			return getPlaylistFromPartnerAPI(id, preview);
 		} else {
 			return getPlaylistFromWebAPI(id, preview);
@@ -918,6 +1068,8 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 			return AudioReference.NO_TRACK;
 		}
 
+		var playlistArtworkUrl = extractFirstImageUrl(json.get("images"));
+
 		var tracks = new ArrayList<AudioTrack>();
 		JsonBrowser page;
 		var offset = 0;
@@ -932,13 +1084,13 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 					continue;
 				}
 
-				tracks.add(this.parseTrack(track, preview));
+				tracks.add(this.parseTrack(track, preview, playlistArtworkUrl));
 			}
 
 		}
 		while (page.get("next").text() != null && ++pages < this.playlistPageLimit);
 
-		return new SpotifyAudioPlaylist(json.get("name").safeText(), tracks, ExtendedAudioPlaylist.Type.PLAYLIST, json.get("external_urls").get("spotify").text(), json.get("images").index(0).get("url").text(), json.get("owner").get("display_name").text(), (int) json.get("tracks").get("total").asLong(0));
+		return new SpotifyAudioPlaylist(json.get("name").safeText(), tracks, ExtendedAudioPlaylist.Type.PLAYLIST, json.get("external_urls").get("spotify").text(), playlistArtworkUrl, json.get("owner").get("display_name").text(), (int) json.get("tracks").get("total").asLong(0));
 	}
 
 	public AudioItem getArtist(String id, boolean preview) throws IOException {
@@ -960,7 +1112,9 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 	}
 
 	public AudioItem getTrack(String id, boolean preview) throws IOException {
-		if (shouldUsePartnerAPI()) {
+		var usePartnerApi = shouldUsePartnerAPI();
+		logLoadPath("track", id, preview, usePartnerApi);
+		if (usePartnerApi) {
 			return getTrackFromPartnerAPI(id, preview);
 		} else {
 			return getTrackFromWebAPI(id, preview);
@@ -987,7 +1141,13 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 				return AudioReference.NO_TRACK;
 			}
 
-			return parsePartnerTrack(trackData, preview);
+			var parsedTrack = parsePartnerTrack(trackData, preview);
+			if (parsedTrack == null) {
+				log.debug("Partner API returned track {} without required uri/id, falling back to Web API", id);
+				return getTrackFromWebAPI(id, preview);
+			}
+
+			return parsedTrack;
 
 		} catch (Exception e) {
 			log.warn("Failed to get track from Partner API, falling back to Web API: {}", e.getMessage());
@@ -1029,6 +1189,18 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 	}
 
 	private AudioTrack parseTrack(JsonBrowser json, boolean preview) {
+		return parseTrack(json, preview, null);
+	}
+
+	private AudioTrack parseTrack(JsonBrowser json, boolean preview, @Nullable String fallbackArtworkUrl) {
+		var artworkUrl = firstNonBlank(
+			extractFirstImageUrl(json.get("album").get("images")),
+			extractFirstImageUrl(json.get("album").get("coverArt").get("sources")),
+			extractFirstImageUrl(json.get("images")),
+			extractFirstImageUrl(json.get("artists").index(0).get("images")),
+			fallbackArtworkUrl
+		);
+
 		return new SpotifyAudioTrack(
 			new AudioTrackInfo(
 				json.get("name").safeText(),
@@ -1037,7 +1209,7 @@ public class SpotifySourceManager extends MirroringAudioSourceManager implements
 				json.get("id").text() != null ? json.get("id").text() : "local",
 				false,
 				json.get("external_urls").get("spotify").text(),
-				json.get("album").get("images").index(0).get("url").text(),
+				artworkUrl,
 				json.get("external_ids").get("isrc").text()
 			),
 			json.get("album").get("name").text(),

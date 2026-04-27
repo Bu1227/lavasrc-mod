@@ -5,3 +5,5 @@ build
 application.yml
 logs/
 gradle.properties
+.vscode/
+bin
